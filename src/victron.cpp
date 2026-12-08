@@ -19,6 +19,12 @@ static constexpr uint8_t REC_AC_CHARGER = 0x08;
 
 void victronSetDebug(bool on) { s_debug = on; }
 
+bool victronEnabled(VicKind k) {
+  for (auto &d : s_dev)
+    if (d.kind == k) return d.enabled;
+  return false;
+}
+
 static std::string lower(const char *s) {
   std::string r(s);
   for (auto &c : r) c = tolower((unsigned char)c);

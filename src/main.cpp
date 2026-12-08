@@ -2,6 +2,8 @@
 //
 // Buttons:  OK (confirm) = release / reclaim the JK BMS for the phone app
 //           Back         = full refresh now (clears ghosting)
+//           Power        = wake and update now; hold ~1 s to switch off
+// On battery it wakes once a minute, reads everything, redraws, and sleeps.
 // Serial (115200):  r = release/reclaim JK, d = debug, p = print values,
 //                   s = dump screen (tools/grab_screen.py), h = help
 
@@ -9,6 +11,7 @@
 #include <NimBLEDevice.h>
 #include <sys/time.h>
 #include <time.h>
+#include <esp_system.h>
 
 #include "board.h"
 #include "jkbms.h"
@@ -102,7 +105,24 @@ static void fillDemo() {
 }
 
 // ------------------------------------------------------------------ serial print
+static uint32_t s_cycles = 0;  // battery-mode wake cycles since boot
+
+static const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power-on (battery was disconnected or first boot)";
+    case ESP_RST_SW: return "software restart";
+    case ESP_RST_PANIC: return "crash";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_DEEPSLEEP: return "wake from deep sleep";
+    case ESP_RST_BROWNOUT: return "brownout (low voltage)";
+    case ESP_RST_USB: return "USB reset";
+    default: return "other";
+  }
+}
+
 static void printAll() {
+  Serial.printf("uptime %lus, last reset: %s, cycles %lu\n", (unsigned long)(millis() / 1000), resetReason(),
+                (unsigned long)s_cycles);
   AllData d = snapshot();
   uint32_t up = millis() / 1000;
   auto age = [](uint32_t t) -> long { return t ? (long)((millis() - t) / 1000) : -1; };
@@ -125,6 +145,8 @@ static void toggleJk() {
 }
 
 static bool s_forceRedraw = true, s_forceFull = false;
+static bool s_forceBattery = false;  // test: run battery cycles even on USB
+static uint32_t s_liveUntil = 0;
 
 static void handleSerial() {
   while (Serial.available()) {
@@ -138,17 +160,47 @@ static void handleSerial() {
         break;
       case 'p': printAll(); break;
       case 's': uiDumpFrame(); break;
+      case 'b':
+        s_forceBattery = !s_forceBattery;
+        s_liveUntil = 0;
+        Serial.printf("battery mode test %s\n", s_forceBattery ? "on" : "off");
+        break;
       case 'h': case '?':
-        Serial.println("r = release/reclaim JK, d = debug, p = print values, s = dump screen, h = help");
+        Serial.println("r = release/reclaim JK, d = debug, p = print values, s = dump screen, b = battery-mode test, h = help");
         break;
     }
   }
 }
 
+// ------------------------------------------------------------------ radio
+static bool s_bleOn = false;
+
+static void bleUp() {
+  if (s_bleOn) return;
+  NimBLEDevice::init("");
+  NimBLEDevice::setMTU(247);
+  jkBleUp();
+  g_scanHold = false;
+  startScan();
+  s_bleOn = true;
+}
+
+static void bleDown() {
+  if (!s_bleOn) return;
+  g_scanHold = true;
+  NimBLEDevice::getScan()->stop();
+  NimBLEDevice::deinit(true);  // disconnects the JK and turns the radio off
+  jkBleDown();
+  s_bleOn = false;
+}
+
 // ------------------------------------------------------------------ screen
-static void redraw(bool full) {
+static uint32_t s_lastFull = 0;
+
+static void redraw(bool full, bool panelOff) {
   UiStatus st;
   st.demo = s_demo;
+  st.live = board::usbHost() || (int32_t)(s_liveUntil - millis()) > 0;
   st.jkReleased = jkIsReleased();
   st.jkReleaseLeftMs = jkReleaseRemainingMs();
   st.jkConnected = jkIsConnected();
@@ -161,38 +213,193 @@ static void redraw(bool full) {
     st.clockM = lt.tm_min;
   }
   st.x3Battery = board::gaugePercent();
+  st.x3Current = board::gaugeAvgCurrent();
 
+  if (s_lastFull == 0 || millis() - s_lastFull >= FULL_REFRESH_MS) full = true;
   uint32_t t0 = millis();
   uiRender(snapshot(), st, STALE_MS);
-  board::show(full ? board::Refresh::Full : board::Refresh::Fast);
+  board::show(full ? board::Refresh::Full : board::Refresh::Fast, panelOff);
+  if (full) s_lastFull = millis();
   if (s_debug) Serial.printf("[ui] %s refresh in %lums\n", full ? "full" : "fast", (unsigned long)(millis() - t0));
 }
 
-// Hold power ~1 s to switch off. Only armed once the button has been seen
-// released since boot, so the press that woke the X3 can't switch it off again.
+static constexpr uint32_t INTERACTIVE_MS = 30000;
+
+// Power button: short press = update now (and stay awake 30 s for OK / Back);
+// hold ~1 s = switch off. Once a press is seen, the pin itself is watched until
+// release, so time spent redrawing between polls can't turn a tap into a hold.
+// Needs a release first after boot, so the press that powered it on is ignored.
 static void checkPowerButton() {
   static bool armed = false;
-  static uint32_t downAt = 0;
-  bool down = board::isPressed(board::POWER);
-  if (!down) { armed = true; downAt = 0; return; }
+  if (!board::powerHeld()) { armed = true; return; }
   if (!armed) return;
-  if (!downAt) downAt = millis() | 1;
-  if (millis() - downAt < 1000) return;
+  armed = false;
+  const uint32_t t = millis();
+  while (board::powerHeld()) {
+    if (millis() - t >= 1000) break;
+    delay(10);
+  }
+  if (millis() - t < 1000) {  // short press
+    s_forceRedraw = true;
+    s_liveUntil = millis() + INTERACTIVE_MS;
+    return;
+  }
 
   Serial.println("Power off");
-  NimBLEDevice::getScan()->stop();
-  if (jkIsConnected()) jkRelease(0);  // disconnect the BMS cleanly
-  delay(200);
+  bleDown();
   uiRenderOff(snapshot(), STALE_MS);
-  board::show(board::Refresh::Full);
+  board::show(board::Refresh::Full, true);
   board::powerOff();
+}
+
+// ------------------------------------------------------------------ modes
+// Live: radio on, JK held connected, redraw every 30 s. Used while a PC is
+// attached over USB, for 30 s after boot, and for 30 s after a power-button wake
+// (so OK / Back can be used).
+// Battery: once a minute wake, collect data for a few seconds, redraw, then
+// light-sleep with the radio off until the next minute.
+static constexpr uint32_t COLLECT_MAX_MS = 6000;
+static constexpr uint32_t JK_FETCH_MS = 7000;
+static constexpr uint32_t JK_EVERY_MS = 5 * 60000;  // battery mode: read the BMS every 5 min
+static void handleButtons() {
+  board::update();
+  checkPowerButton();
+  if (board::wasPressed(board::CONFIRM)) {
+    toggleJk();
+    s_forceRedraw = true;
+    s_liveUntil = millis() + INTERACTIVE_MS;
+  }
+  if (board::wasPressed(board::BACK)) {
+    s_forceRedraw = s_forceFull = true;
+    s_liveUntil = millis() + INTERACTIVE_MS;
+  }
+}
+
+static void liveStep() {
+  static uint32_t lastDraw = 0, lastSig = 0, lastSigCheck = 0;
+  static int lastMinute = -1;
+  const uint32_t now = millis();
+
+  bleUp();
+  handleButtons();
+  handleSerial();
+  jkLoop();
+  if (s_demo) fillDemo();
+
+  // Redraw on schedule, on request, at each minute change, or early (>= 5 s
+  // apart) when a source goes stale or comes back.
+  time_t wall = time(nullptr);
+  int minuteNow = (int)((wall / 60) % 60);
+  bool due = s_forceRedraw || now - lastDraw >= REDRAW_MS || (wall > 1735689600 && minuteNow != lastMinute);
+  if (!due && now - lastDraw >= MIN_REDRAW_GAP_MS && now - lastSigCheck >= 1000) {
+    lastSigCheck = now;
+    AllData d = snapshot();
+    auto f = [&](uint32_t t) { return (uint32_t)(t && now - t <= STALE_MS); };
+    uint32_t sigNow = f(d.shunt.t) | (uint32_t)(d.jk.t && now - d.jk.t <= JK_STALE_MS) << 1 | f(d.solar.t) << 2 | f(d.dcdc.t) << 3 | f(d.charger.t) << 4 |
+                      (uint32_t)jkIsReleased() << 5 | (uint32_t)jkIsConnected() << 6;
+    if (sigNow != lastSig) { lastSig = sigNow; due = true; }
+  }
+  if (due) {
+    redraw(s_forceFull, !board::usbHost());
+    lastDraw = millis();
+    lastMinute = minuteNow;
+    s_forceRedraw = s_forceFull = false;
+  }
+
+  static uint32_t lastPrint = 0;
+  if (s_debug && now - lastPrint >= 5000) { lastPrint = now; printAll(); }
+  delay(15);
+}
+
+// Wait for a Victron source only if it's configured and has been heard in the
+// last 10 minutes (or during the first few cycles after boot), so a device
+// that's switched off (e.g. charger unplugged) doesn't keep the radio on.
+static bool waitingFor(VicKind k, uint32_t t, uint32_t since) {
+  if (!victronEnabled(k)) return false;
+  if (t && (int32_t)(t - since) >= 0) return false;  // already updated this cycle
+  if (t == 0) return s_cycles < 3;
+  return millis() - t < 600000;
+}
+
+static void batteryCycle() {
+  const uint32_t t0 = millis();
+  s_cycles++;
+  // JK this cycle? Every 5 min, or sooner if it has never been read.
+  static uint32_t lastJkTry = 0;
+  const bool jkTurn = !jkIsReleased() && (lastJkTry == 0 || t0 - lastJkTry >= JK_EVERY_MS);
+  bleUp();
+
+  // 1. Listen for Victron adverts (and the JK's advert) for up to 6 s.
+  while (millis() - t0 < COLLECT_MAX_MS) {
+    handleButtons();
+    if (s_demo) fillDemo();
+    AllData d = snapshot();
+    bool more = waitingFor(VicKind::Shunt, d.shunt.t, t0) || waitingFor(VicKind::Solar, d.solar.t, t0) ||
+                waitingFor(VicKind::Dcdc, d.dcdc.t, t0) || waitingFor(VicKind::Charger, d.charger.t, t0);
+    bool jkWanted = jkTurn && jkLastSeen() && millis() - jkLastSeen() < 600000;
+    bool jkHeard = jkLastSeen() && (int32_t)(jkLastSeen() - t0) >= 0;
+    if (!more && (!jkWanted || jkHeard) && millis() - t0 > 800) break;
+    delay(20);
+  }
+
+  // 2. One JK cell frame, then disconnect.
+  if (jkTurn) {
+    // On success wait 5 min. On failure (not heard yet, or a weak link timing
+    // out) retry next minute, up to 3 times, then back off to 5 min.
+    static uint8_t jkFails = 0;
+    if (jkFetchOnce(JK_FETCH_MS) || ++jkFails >= 3) {
+      jkFails = 0;
+      lastJkTry = t0 | 1;
+    }
+  }
+
+  // 3. Radio off, redraw, panel off.
+  bleDown();
+  redraw(s_forceFull, true);
+  s_forceRedraw = s_forceFull = false;
+  if (s_debug) Serial.printf("[cycle] awake %lums\n", (unsigned long)(millis() - t0));
+
+  // A PC may have been plugged in while we slept: USB needs a few seconds after
+  // waking to re-attach, so check now (not at wake) and stay awake if it's there.
+  if (board::usbHost() && !s_forceBattery) return;
+
+  // 4. Sleep until the start of the next minute (clock stays exact).
+  uint32_t sleepMs;
+  timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (tv.tv_sec > 1735689600) {
+    uint32_t into = (uint32_t)(tv.tv_sec % 60) * 1000 + tv.tv_usec / 1000;
+    sleepMs = 60000 - into;
+    if (sleepMs < 10000) sleepMs += 60000;
+  } else {
+    uint32_t awake = millis() - t0;
+    sleepMs = awake < 50000 ? 60000 - awake : 10000;
+  }
+  Serial.flush();
+  if (s_forceBattery && board::usbHost()) {
+    // 'b' test on USB: wait instead of light sleep so the serial log survives.
+    if (s_debug) Serial.printf("[cycle] (test) would sleep %lums\n", (unsigned long)sleepMs);
+    for (uint32_t w = millis(); millis() - w < sleepMs;) {
+      board::update();
+      if (board::powerHeld()) { s_liveUntil = millis() + INTERACTIVE_MS; s_forceRedraw = true; break; }
+      handleSerial();
+      if (!s_forceBattery) break;
+      delay(20);
+    }
+  } else if (board::lightSleep(sleepMs)) {
+    // Power button: show fresh data now and stay awake briefly for buttons.
+    s_liveUntil = millis() + INTERACTIVE_MS;
+    s_forceRedraw = true;
+  }
 }
 
 void setup() {
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);  // never block on serial when no PC is attached
   uint32_t t0 = millis();
-  while (!Serial && millis() - t0 < 2000) delay(10);
-  Serial.println("\n=== van-dash ===  WiFi: off");
+  while (!Serial && millis() - t0 < 1500) delay(10);
+  Serial.printf("\n=== van-dash ===  WiFi: off  reset reason: %s\n", resetReason());
+  setCpuFrequencyMhz(80);  // enough for BLE and the panel; saves power
 
   board::begin();
   uiBegin();
@@ -214,51 +421,14 @@ void setup() {
   s_demo = isPlaceholder(SHUNT_MAC) && isPlaceholder(JK_MAC);
   if (s_demo) Serial.println("No devices configured in secrets.h: showing DEMO data");
 
-  NimBLEDevice::init("");
-  NimBLEDevice::setMTU(247);
   victronInit();
   jkInit();
-  startScan();
+  s_liveUntil = millis() + INTERACTIVE_MS;
   Serial.println("h = help");
 }
 
 void loop() {
-  static uint32_t lastDraw = 0, lastFull = 0, lastSig = 0, lastSigCheck = 0;
-  const uint32_t now = millis();
-
-  board::update();
-  checkPowerButton();
-  if (board::wasPressed(board::CONFIRM)) { toggleJk(); s_forceRedraw = true; }
-  if (board::wasPressed(board::BACK)) { s_forceRedraw = true; s_forceFull = true; }
-  handleSerial();
-  jkLoop();
-  if (s_demo) fillDemo();
-
-  // Redraw: on schedule, on request, or early when what's shown changes
-  // (e.g. a source goes stale or comes back), but not more often than every 5 s.
-  static int lastMinute = -1;
-  time_t wall = time(nullptr);
-  int minuteNow = (int)((wall / 60) % 60);
-  bool due = s_forceRedraw || now - lastDraw >= REDRAW_MS || (wall > 1735689600 && minuteNow != lastMinute);
-  if (!due && now - lastDraw >= MIN_REDRAW_GAP_MS && now - lastSigCheck >= 1000) {
-    lastSigCheck = now;
-    // Cheap check: staleness flips are what matter between scheduled redraws.
-    AllData d = snapshot();
-    auto f = [&](uint32_t t) { return (uint32_t)(t && now - t <= STALE_MS); };
-    uint32_t sigNow = f(d.shunt.t) | f(d.jk.t) << 1 | f(d.solar.t) << 2 | f(d.dcdc.t) << 3 | f(d.charger.t) << 4 |
-                      (uint32_t)jkIsReleased() << 5 | (uint32_t)jkIsConnected() << 6;
-    if (sigNow != lastSig) { lastSig = sigNow; due = true; }
-  }
-  if (due) {
-    bool full = s_forceFull || now - lastFull >= FULL_REFRESH_MS || lastFull == 0;
-    redraw(full);
-    lastDraw = millis();
-    lastMinute = minuteNow;
-    if (full) lastFull = lastDraw;
-    s_forceRedraw = s_forceFull = false;
-  }
-
-  static uint32_t lastPrint = 0;
-  if (s_debug && now - lastPrint >= 5000) { lastPrint = now; printAll(); }
-  delay(15);
+  bool live = (board::usbHost() && !s_forceBattery) || (int32_t)(s_liveUntil - millis()) > 0;
+  if (live) liveStep();
+  else batteryCycle();
 }

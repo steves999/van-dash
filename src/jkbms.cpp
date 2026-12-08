@@ -42,6 +42,7 @@ static volatile uint32_t s_lastFrame = 0;
 static volatile bool s_gotCellInfo = false;
 // Default: 32-cell layout (B1A8S10P hw 11.x / 19.x). Corrected from device info.
 static volatile bool s_proto32 = true;
+static volatile bool s_haveDevInfo = false;
 
 static std::vector<uint8_t> s_buf;
 
@@ -91,6 +92,7 @@ static void decodeDeviceInfo(const uint8_t *d) {
   memcpy(sw, d + 30, 8);
   unsigned major = strtoul(sw, nullptr, 10);
   if (major) s_proto32 = major >= 11;
+  s_haveDevInfo = true;
   Serial.printf("[jk] device info: model '%s' hw '%s' sw '%s' -> %s layout\n", model, hw, sw,
                 s_proto32 ? "32-cell" : "24-cell");
   portENTER_CRITICAL(&stateLock);
@@ -178,15 +180,24 @@ void jkInit() {
     return;
   }
   s_buf.reserve(FRAME_LEN + 256);
-  s_client = NimBLEDevice::createClient();
-  s_client->setClientCallbacks(&s_clientCb, false);
-  s_client->setConnectTimeout(8000);
   NimBLEAddress a(std::string(JK_MAC), BLE_ADDR_PUBLIC);
   memcpy(s_macVal, a.getVal(), 6);
   Serial.printf("[jk] BMS: %s\n", JK_MAC);
 }
 
-static bool tryConnect() {
+void jkBleUp() {
+  if (!s_configured) return;
+  s_client = NimBLEDevice::createClient();
+  s_client->setClientCallbacks(&s_clientCb, false);
+  s_client->setConnectTimeout(8000);
+}
+
+void jkBleDown() {
+  s_client = nullptr;  // deleted by NimBLEDevice::deinit(true)
+  s_wr = nullptr;
+}
+
+static bool tryConnect(bool resumeScan) {
   NimBLEScan *scan = NimBLEDevice::getScan();
   g_scanHold = true;
   bool wasScanning = scan->isScanning();
@@ -216,8 +227,10 @@ static bool tryConnect() {
     }
   }
 
-  g_scanHold = false;
-  if (wasScanning || !scan->isScanning()) scan->start(0, false, true);
+  if (resumeScan) {
+    g_scanHold = false;
+    scan->start(0, false, true);
+  }
   if (!ok) {
     s_fails++;
     Serial.printf("[jk] connect failed (error %d, rssi %d, addr type %u)\n", s_lastErr, s_rssi, s_addrType);
@@ -231,12 +244,12 @@ static bool tryConnect() {
   s_connectedAt = millis();
   s_lastFrame = millis();
   s_lastCellReq = 0;
-  sendReadRequest(CMD_DEVICE_INFO);
+  if (!s_haveDevInfo) sendReadRequest(CMD_DEVICE_INFO);
   return true;
 }
 
 void jkLoop() {
-  if (!s_configured) return;
+  if (!s_configured || !s_client) return;
   uint32_t now = millis();
 
   if (s_released) {
@@ -254,7 +267,7 @@ void jkLoop() {
     // advertising while the phone app is connected, or may be out of range.
     if (!s_lastSeen || now - s_lastSeen > SEEN_WINDOW_MS) return;
     if ((int32_t)(now - s_nextAttempt) < 0) return;
-    if (tryConnect()) {
+    if (tryConnect(true)) {
       s_backoff = 5000;
     } else {
       s_nextAttempt = millis() + s_backoff;
@@ -309,7 +322,7 @@ void jkOnAdvert(const uint8_t *addrVal, uint8_t addrType, int rssi) {
 void jkStatusText(char *out, size_t n) {
   uint32_t now = millis();
   if (!s_configured) { snprintf(out, n, "not configured in secrets.h"); return; }
-  if (s_client->isConnected()) {
+  if (s_client && s_client->isConnected()) {
     snprintf(out, n, s_gotCellInfo ? "connected" : "connected, waiting for data");
     return;
   }
@@ -324,3 +337,29 @@ void jkStatusText(char *out, size_t n) {
     snprintf(out, n, "heard %d dBm, connecting...", s_rssi);
   }
 }
+
+// Battery mode: connect, read one cell-info frame, disconnect. Blocking.
+// Skips the attempt if the JK hasn't been heard recently (phone app connected,
+// or out of range), so a missing BMS doesn't cost radio time every cycle.
+bool jkFetchOnce(uint32_t timeoutMs) {
+  if (!s_configured || s_released || !s_client) return false;
+  if (!s_lastSeen || millis() - s_lastSeen > 90000) return false;
+  const uint32_t t0 = millis();
+  if (!s_client->isConnected() && !tryConnect(false)) return false;
+  s_gotCellInfo = false;
+  uint32_t lastReq = 0;
+  while (millis() - t0 < timeoutMs && !s_gotCellInfo && s_client->isConnected()) {
+    if (millis() - s_connectedAt > 300 && millis() - lastReq > 2000) {
+      lastReq = millis();
+      sendReadRequest(CMD_CELL_INFO);
+    }
+    delay(20);
+  }
+  const bool ok = s_gotCellInfo;
+  if (s_client->isConnected()) s_client->disconnect();
+  for (int i = 0; i < 25 && s_client->isConnected(); i++) delay(20);
+  if (s_debug) Serial.printf("[jk] fetch %s in %lums\n", ok ? "ok" : "FAILED", (unsigned long)(millis() - t0));
+  return ok;
+}
+
+uint32_t jkLastSeen() { return s_lastSeen; }

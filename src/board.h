@@ -22,7 +22,17 @@ constexpr int H = 528;
 constexpr int STRIDE = W / 8;
 
 enum class Refresh { Fast, Full };
-void show(Refresh mode);
+// panelOff: power the panel's driving circuits down after the refresh.
+void show(Refresh mode, bool panelOff = false);
+// True when a USB host (PC) is attached; false on battery or a plain USB charger.
+bool usbHost();
+// Light sleep (RAM kept) for up to ms; wakes early on the power button.
+// Returns true if the power button woke it.
+bool lightSleep(uint32_t ms);
+// Raw power-button level (not debounced).
+bool powerHeld();
+// X3's own average current in mA (negative = discharging), or 0 if unavailable.
+int gaugeAvgCurrent();
 const char *panelController();
 
 // UTC time from the RTC. Returns false if absent or implausible.

@@ -94,7 +94,8 @@ uint32_t uiRender(const AllData &d, const UiStatus &st, uint32_t staleMs) {
   sig = 17;
 
   const bool shuntOk = fresh(d.shunt.t);
-  const bool jkOk = fresh(d.jk.t);
+  // On battery the JK is read every 5 min, so allow it longer before 'stale'.
+  const bool jkOk = d.jk.t && now - d.jk.t <= (staleMs > JK_STALE_MS ? staleMs : JK_STALE_MS);
   const bool solarOk = fresh(d.solar.t);
   const bool dcdcOk = fresh(d.dcdc.t);
   const bool chgOk = fresh(d.charger.t);
@@ -109,11 +110,12 @@ uint32_t uiRender(const AllData &d, const UiStatus &st, uint32_t staleMs) {
 
   // ---------------------------------------------------------- top bar
   g.fillRect(0, 0, board::W, 34, INK);
-  text(12, 25, st.demo ? "VAN POWER  -  DEMO DATA" : "VAN POWER", F_BAR, L, PAPER);
+  text(12, 25, st.demo ? "VAN POWER  -  DEMO DATA" : st.live ? "VAN POWER  -  LIVE" : "VAN POWER", F_BAR, L, PAPER);
   {
     char right[48] = "";
     size_t n = 0;
     if (st.x3Battery >= 0) n += snprintf(right + n, sizeof right - n, "X3 %d%%", st.x3Battery);
+    if (st.x3Current < 0) n += snprintf(right + n, sizeof right - n, " %dmA", -st.x3Current);
     if (st.clockH >= 0) n += snprintf(right + n, sizeof right - n, "%s%02d:%02d", n ? "     " : "", st.clockH, st.clockM);
     text(board::W - 12, 25, right, F_BAR, R, PAPER);
     mix(right);

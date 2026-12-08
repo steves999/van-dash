@@ -8,6 +8,7 @@
 #include <PowerManager.h>
 #include <XteinkDetect.h>
 #include <driver/gpio.h>
+#include <esp_sleep.h>
 
 namespace board {
 
@@ -22,7 +23,17 @@ static EInkDisplay s_epd(EPD_SCLK, EPD_MOSI, EPD_CS, EPD_DC, EPD_RST, EPD_BUSY);
 static InputManager s_input;
 static bool s_first = true;
 
+// GPIO13 gates the X3's battery MOSFET (crosspoint drives it LOW for battery
+// power-off). Xteink's own firmware drives it HIGH at boot; so do we, and we
+// hold it HIGH through light sleep, where pads otherwise drop to their sleep
+// configuration and the X3 loses battery power.
+static constexpr gpio_num_t BATT_LATCH = GPIO_NUM_13;
+
 void begin() {
+  gpio_hold_dis(BATT_LATCH);
+  gpio_set_direction(BATT_LATCH, GPIO_MODE_OUTPUT);
+  gpio_set_level(BATT_LATCH, 1);
+
   // Same order crosspoint-reader uses: choose the board profile and probe which
   // X3 panel controller this unit has (UC8253 or the newer UC8279d) before SPI
   // takes the display pins.
@@ -53,10 +64,10 @@ void powerOff() {
   Serial.end();
   // GPIO13 gates the battery MOSFET: LOW is the battery power-off. Release any
   // pad hold first (a held pad ignores the drive), then hold it LOW through sleep.
-  gpio_hold_dis(GPIO_NUM_13);
-  gpio_set_direction(GPIO_NUM_13, GPIO_MODE_OUTPUT);
-  gpio_set_level(GPIO_NUM_13, 0);
-  gpio_hold_en(GPIO_NUM_13);
+  gpio_hold_dis(BATT_LATCH);
+  gpio_set_direction(BATT_LATCH, GPIO_MODE_OUTPUT);
+  gpio_set_level(BATT_LATCH, 0);
+  gpio_hold_en(BATT_LATCH);
   freeink::PowerManager::powerDownRailsForSleep();
   // Waits for the button to be released, arms wake-on-power-button, sleeps.
   freeink::PowerManager::deepSleepUntilPowerButton();
@@ -68,11 +79,11 @@ const char *panelController() {
   return n ? n : "?";
 }
 
-void show(Refresh mode) {
+void show(Refresh mode, bool panelOff) {
   if (s_first) mode = Refresh::Full;
   s_first = false;
   if (mode == Refresh::Full) s_epd.requestResync(1);
-  s_epd.displayBuffer(mode == Refresh::Full ? EInkDisplay::FULL_REFRESH : EInkDisplay::FAST_REFRESH, false);
+  s_epd.displayBuffer(mode == Refresh::Full ? EInkDisplay::FULL_REFRESH : EInkDisplay::FAST_REFRESH, panelOff);
 }
 
 static bool readRegs(uint8_t addr, uint8_t reg, uint8_t *out, size_t n) {
@@ -115,6 +126,36 @@ int gaugePercent() {
   if (!readRegs(GAUGE_ADDR, 0x2C, r, 2)) return -1;  // StateOfCharge()
   int p = r[0] | (r[1] << 8);
   return p <= 100 ? p : -1;
+}
+
+bool powerHeld() {
+  const int pin = BoardConfig::ACTIVE.input.power;
+  return pin >= 0 && digitalRead(pin) == (BoardConfig::ACTIVE.input.powerActiveHigh ? HIGH : LOW);
+}
+
+bool usbHost() { return Serial.isPlugged(); }
+
+bool lightSleep(uint32_t ms) {
+  const gpio_num_t pin = (gpio_num_t)BoardConfig::ACTIVE.input.power;
+  const bool activeHigh = BoardConfig::ACTIVE.input.powerActiveHigh;
+  gpio_wakeup_enable(pin, activeHigh ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup((uint64_t)ms * 1000ULL);
+  gpio_set_level(BATT_LATCH, 1);
+  gpio_hold_en(BATT_LATCH);  // keep the battery connected while asleep
+  esp_light_sleep_start();
+  gpio_hold_dis(BATT_LATCH);
+  const bool byButton = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO;
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+  gpio_wakeup_disable(pin);
+  return byButton;
+}
+
+int gaugeAvgCurrent() {
+  uint8_t r[2];
+  if (!readRegs(GAUGE_ADDR, 0x14, r, 2)) return 0;  // AverageCurrent(), signed mA
+  return (int16_t)(r[0] | (r[1] << 8));
 }
 
 }  // namespace board

@@ -6,6 +6,13 @@
 // "send cell info" (0x96) requests. No settings register is ever written.
 
 void jkInit();
+// Create / forget the BLE client around each NimBLE init/deinit.
+void jkBleUp();
+void jkBleDown();
+// Battery mode: connect, read one cell-info frame, disconnect.
+bool jkFetchOnce(uint32_t timeoutMs);
+// millis() when the JK's advert was last heard (0 = never).
+uint32_t jkLastSeen();
 // Drive connection state; call from loop(). A connect attempt blocks for up to
 // ~8 s and pauses the Victron scan meanwhile.
 void jkLoop();

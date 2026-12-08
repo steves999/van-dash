@@ -23,3 +23,4 @@ void victronInit();
 bool victronOnAdvert(const std::string &macLower, const std::string &mfgData);
 const char *victronStateName(uint8_t state);
 void victronSetDebug(bool on);
+bool victronEnabled(VicKind k);
