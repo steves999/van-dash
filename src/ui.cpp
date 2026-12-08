@@ -166,7 +166,8 @@ uint32_t uiRender(const AllData &d, const UiStatus &st, uint32_t staleMs) {
     else snprintf(b, sizeof b, "--");
     row("Time left", b);
 
-    if (shuntOk && !isnan(d.shunt.consumedAh)) snprintf(b, sizeof b, "%.1f Ah", d.shunt.consumedAh);
+    if (shuntOk && !isnan(d.shunt.consumedAh))
+      snprintf(b, sizeof b, "%.1f Ah", fabsf(d.shunt.consumedAh) < 0.05f ? 0.0f : d.shunt.consumedAh);
     else if (jkOk && !isnan(d.jk.remainAh)) snprintf(b, sizeof b, "%.0f Ah left", d.jk.remainAh);
     else snprintf(b, sizeof b, "--");
     row("Used", b);
@@ -272,10 +273,12 @@ uint32_t uiRender(const AllData &d, const UiStatus &st, uint32_t staleMs) {
   } else {
     float in = (solarOk ? solarA : 0) + (chgOk ? chgA : 0);
     float loads = max(0.f, in - d.shunt.amps);
-    bool approx = dcdcRunning || !solarOk || !chgOk || !dcdcOk;
+    // A silent Blue Smart charger is unplugged from mains (it only powers its
+    // Bluetooth from mains), so it counts as 0 A rather than making Loads approximate.
+    bool approx = dcdcRunning || !solarOk || !dcdcOk;
     snprintf(w, sizeof w, "%s%.0f W", approx ? "~" : "", loads * d.shunt.volts);
     snprintf(a, sizeof a, "%.1f A", loads);
-    const char *why = dcdcRunning ? "~ excludes DC-DC input" : (!solarOk || !chgOk || !dcdcOk) ? "~ a source is stale" : "";
+    const char *why = dcdcRunning ? "~ excludes DC-DC input" : (!solarOk || !dcdcOk) ? "~ a source is stale" : "";
     flow("OUT", "Loads", w, a, why, nullptr);
   }
 
