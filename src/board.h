@@ -1,0 +1,33 @@
+#pragma once
+#include <Arduino.h>
+
+// Xteink X3 hardware: e-ink panel, buttons, DS3231 RTC, BQ27220 fuel gauge.
+
+namespace board {
+
+enum Button : uint8_t { BACK = 0, CONFIRM = 1, LEFT = 2, RIGHT = 3, UP = 4, DOWN = 5, POWER = 6 };
+
+void begin();
+void update();  // poll buttons; call often
+bool wasPressed(Button b);
+bool isPressed(Button b);
+
+// Power off: panel to sleep, battery switch (GPIO13) off, chip into deep sleep
+// until the power button is pressed. Draw the "off" screen first. Never returns.
+[[noreturn]] void powerOff();
+
+uint8_t *frameBuffer();  // 792x528, 1 bpp, MSB first, bit 1 = white
+constexpr int W = 792;
+constexpr int H = 528;
+constexpr int STRIDE = W / 8;
+
+enum class Refresh { Fast, Full };
+void show(Refresh mode);
+const char *panelController();
+
+// UTC time from the RTC. Returns false if absent or implausible.
+bool rtcEpoch(time_t &utc);
+// X3's own battery, 0..100, or -1 if unavailable.
+int gaugePercent();
+
+}  // namespace board
