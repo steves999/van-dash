@@ -10,7 +10,7 @@ struct UiStatus {
   char jkDetail[80] = "";
   int clockH = -1, clockM = -1;  // -1 = no clock
   int x3Battery = -1;
-  int x3Current = 0;  // mA, negative = discharging
+  int x3LifeMin = -1;  // estimated X3 battery life left, minutes (-1 = not known yet)
 };
 
 void uiBegin();

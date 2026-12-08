@@ -107,6 +107,31 @@ static void fillDemo() {
 // ------------------------------------------------------------------ serial print
 static uint32_t s_cycles = 0;  // battery-mode wake cycles since boot
 
+// ------------------------------------------------------------------ X3 battery life
+// Measured from how fast the gauge's remaining mAh falls while unplugged
+// (the gauge's own current reading is taken while awake, so it overstates).
+// Restarts whenever the X3 is charging or on a PC. Needs 20 min and a 3 mAh
+// drop before showing anything.
+static uint32_t s_lifeT0 = 0;
+static int s_lifeMah0 = -1;
+static float s_mAavg = NAN;
+
+static int x3LifeMinutes() {
+  const int mah = board::gaugeRemainingMah();
+  if (mah < 0) return -1;
+  const bool external = board::usbHost() || board::gaugeAvgCurrent() > 0;
+  if (external || s_lifeMah0 < 0 || mah > s_lifeMah0) {
+    s_lifeT0 = millis();
+    s_lifeMah0 = mah;
+    if (external) s_mAavg = NAN;
+  }
+  const uint32_t el = millis() - s_lifeT0;
+  const int drop = s_lifeMah0 - mah;
+  if (el >= 20 * 60000UL && drop >= 3) s_mAavg = drop / (el / 3600000.0f);
+  if (isnan(s_mAavg) || s_mAavg <= 0) return -1;
+  return (int)(mah / s_mAavg * 60.0f);
+}
+
 static const char *resetReason() {
   switch (esp_reset_reason()) {
     case ESP_RST_POWERON: return "power-on (battery was disconnected or first boot)";
@@ -123,6 +148,9 @@ static const char *resetReason() {
 static void printAll() {
   Serial.printf("uptime %lus, last reset: %s, cycles %lu\n", (unsigned long)(millis() / 1000), resetReason(),
                 (unsigned long)s_cycles);
+  Serial.printf("X3 battery %d%%, %d of %d mAh, average %.1f mA since unplugged (%lu min)\n", board::gaugePercent(),
+                board::gaugeRemainingMah(), board::gaugeFullMah(), s_mAavg,
+                (unsigned long)((millis() - s_lifeT0) / 60000));
   AllData d = snapshot();
   uint32_t up = millis() / 1000;
   auto age = [](uint32_t t) -> long { return t ? (long)((millis() - t) / 1000) : -1; };
@@ -213,7 +241,7 @@ static void redraw(bool full, bool panelOff) {
     st.clockM = lt.tm_min;
   }
   st.x3Battery = board::gaugePercent();
-  st.x3Current = board::gaugeAvgCurrent();
+  st.x3LifeMin = x3LifeMinutes();
 
   if (s_lastFull == 0 || millis() - s_lastFull >= FULL_REFRESH_MS) full = true;
   uint32_t t0 = millis();

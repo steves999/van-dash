@@ -39,5 +39,8 @@ const char *panelController();
 bool rtcEpoch(time_t &utc);
 // X3's own battery, 0..100, or -1 if unavailable.
 int gaugePercent();
+// X3 battery RemainingCapacity / FullChargeCapacity in mAh, or -1.
+int gaugeRemainingMah();
+int gaugeFullMah();
 
 }  // namespace board

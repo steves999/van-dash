@@ -128,6 +128,15 @@ int gaugePercent() {
   return p <= 100 ? p : -1;
 }
 
+static int gaugeWord(uint8_t reg) {
+  uint8_t r[2];
+  if (!readRegs(GAUGE_ADDR, reg, r, 2)) return -1;
+  int v = r[0] | (r[1] << 8);
+  return v < 0x7FFF ? v : -1;
+}
+int gaugeRemainingMah() { return gaugeWord(0x10); }
+int gaugeFullMah() { return gaugeWord(0x12); }
+
 bool powerHeld() {
   const int pin = BoardConfig::ACTIVE.input.power;
   return pin >= 0 && digitalRead(pin) == (BoardConfig::ACTIVE.input.powerActiveHigh ? HIGH : LOW);

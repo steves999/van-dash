@@ -115,7 +115,11 @@ uint32_t uiRender(const AllData &d, const UiStatus &st, uint32_t staleMs) {
     char right[48] = "";
     size_t n = 0;
     if (st.x3Battery >= 0) n += snprintf(right + n, sizeof right - n, "X3 %d%%", st.x3Battery);
-    if (st.x3Current < 0) n += snprintf(right + n, sizeof right - n, " %dmA", -st.x3Current);
+    if (st.x3LifeMin >= 0) {
+      int h = st.x3LifeMin / 60;
+      if (h >= 48) n += snprintf(right + n, sizeof right - n, "  ~%.1f days", h / 24.0f);
+      else n += snprintf(right + n, sizeof right - n, "  ~%dh", h > 0 ? h : 1);
+    }
     if (st.clockH >= 0) n += snprintf(right + n, sizeof right - n, "%s%02d:%02d", n ? "     " : "", st.clockH, st.clockM);
     text(board::W - 12, 25, right, F_BAR, R, PAPER);
     mix(right);
