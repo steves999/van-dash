@@ -154,17 +154,26 @@ uint32_t uiRender(const AllData &d, const UiStatus &st, uint32_t staleMs) {
 
   // left rows
   {
-    int y = 262;
+    int y = 256;
     auto row = [&](const char *label, const char *val) {
       text(LX, y, label, F_LABEL);
       text(LX + LW - 4, y + 2, val, F_VAL, R);
+      mix(label);
       mix(val);
-      y += 44;
+      y += 41;
     };
     if (shuntOk && !isnan(d.shunt.volts)) snprintf(b, sizeof b, "%.2f V", d.shunt.volts);
     else if (!isnan(vb)) snprintf(b, sizeof b, "%.2f V", vb);
     else snprintf(b, sizeof b, "--");
     row("Battery", b);
+
+    // Into (+) or out of (-) the battery: shunt, else BMS.
+    const float batA = shuntOk ? d.shunt.amps : (jkOk ? d.jk.amps : NAN);
+    const char *lbl = isnan(batA) ? "Battery flow" : batA > 0.3f ? "Charging" : batA < -0.3f ? "Discharging" : "Idle";
+    if (isnan(batA)) snprintf(b, sizeof b, "--");
+    else if (isnan(vb)) snprintf(b, sizeof b, "%.1f A", fabsf(batA));
+    else snprintf(b, sizeof b, "%.0f W  %.1f A", fabsf(batA * vb), fabsf(batA));
+    row(lbl, b);
 
     if (shuntOk && d.shunt.ttgMin >= 0)
       snprintf(b, sizeof b, "%dh %02dm", d.shunt.ttgMin / 60, d.shunt.ttgMin % 60);
@@ -180,41 +189,50 @@ uint32_t uiRender(const AllData &d, const UiStatus &st, uint32_t staleMs) {
   }
   g.fillRect(LX + LW + 14, 48, 2, 362, INK);
 
-  // ---------------------------------------------------------- right: net
   const int RX = LX + LW + 32, RE = board::W - 16, RW = RE - RX;
-  float net = shuntOk ? d.shunt.amps : (jkOk ? d.jk.amps : NAN);
-  if (isnan(net)) {
-    text(RX, 66, "NET", F_LABELB);
-    fmtAge(b, sizeof b, d.shunt.t);
-    staleBox(RX + 60, 46, b);
-    text(RX, 140, "--", F_NET);
-    mix(b);
-  } else {
-    const char *lbl = net > 0.3f ? "CHARGING" : net < -0.3f ? "DISCHARGING" : "IDLE";
-    text(RX, 66, lbl, F_LABELB);
-    if (!shuntOk) text(RX + textW(F_LABELB, lbl) + 10, 66, "(from BMS)", F_LABEL);
-    if (!isnan(vb)) {
-      snprintf(b, sizeof b, "%+.0f", net * vb);
-      int w = text(RX, 140, b, F_NET);
-      text(RX + w + 14, 140, "W", F_NETUNIT);
-      mix(b);
-    }
-    snprintf(b2, sizeof b2, "%+.1f A", net);
-    text(RE, 140, b2, F_NETA, R);
-    mix(b2);
-  }
-  g.drawFastHLine(RX, 166, RW, INK);
-  g.drawFastHLine(RX, 167, RW, INK);
-
   // ---------------------------------------------------------- flows
+  // Charge sources in W: solar uses the MPPT's PV power (as VictronConnect and
+  // VoltDash do), mains uses its output current x battery voltage. The Orion
+  // reports no current, so a running DC-DC makes the totals approximate.
   float solarA = solarOk ? d.solar.amps : NAN;
+  float solarW = NAN;
+  if (solarOk) solarW = d.solar.pvWatts >= 0 ? (float)d.solar.pvWatts : (isnan(vb) ? NAN : solarA * vb);
   float chgA = NAN;
   if (chgOk) {
     chgA = 0;
     for (int i = 0; i < 3; i++)
       if (!isnan(d.charger.amps[i])) chgA += d.charger.amps[i];
   }
+  const float chgW = chgOk && !isnan(vb) ? chgA * vb : NAN;
   const bool dcdcRunning = dcdcOk && d.dcdc.state != 0 && d.dcdc.state != 0xFF;
+  // A silent Blue Smart is unplugged from mains (it powers its Bluetooth from
+  // mains), so it counts as 0 W rather than making the totals approximate.
+  const bool approx = dcdcRunning || !solarOk || !dcdcOk;
+  const float inW = (isnan(solarW) ? 0 : solarW) + (isnan(chgW) ? 0 : chgW);
+  const float batW = shuntOk && !isnan(d.shunt.amps) && !isnan(d.shunt.volts) ? d.shunt.amps * d.shunt.volts : NAN;
+  const float outW = isnan(batW) ? NAN : max(0.f, inW - batW);  // loads = in - into battery
+
+  // ---------------------------------------------------------- right: totals
+  {
+    const int cx[2] = {RX, RX + RW / 2 + 10};
+    const char *lbl[2] = {"TOTAL IN", "TOTAL OUT"};
+    const float val[2] = {(solarOk || chgOk) ? inW : NAN, outW};
+    for (int i = 0; i < 2; i++) {
+      int lw = text(cx[i], 66, lbl[i], F_LABELB);
+      if (approx && !isnan(val[i])) text(cx[i] + lw + 8, 66, dcdcRunning ? "+ DC-DC" : "approx", F_LABEL);
+      if (isnan(val[i])) {
+        text(cx[i], 140, "--", F_NET);
+      } else {
+        snprintf(b, sizeof b, "%.0f", val[i]);
+        int w = text(cx[i], 140, b, F_NET);
+        text(cx[i] + w + 8, 140, "W", F_NETUNIT);
+        mix(b);
+      }
+    }
+    g.fillRect(RX + RW / 2 - 2, 50, 2, 100, INK);
+  }
+  g.drawFastHLine(RX, 166, RW, INK);
+  g.drawFastHLine(RX, 167, RW, INK);
 
   int y = 176;
   auto flow = [&](const char *kind, const char *name, const char *watts, const char *amps, const char *note,
@@ -246,8 +264,12 @@ uint32_t uiRender(const AllData &d, const UiStatus &st, uint32_t staleMs) {
     fmtAge(st_, sizeof st_, d.solar.t);
     flow("IN", "Solar", nullptr, nullptr, "", st_);
   } else {
-    wattsStr(w, sizeof w, solarA);
-    snprintf(a, sizeof a, "%.1f A", solarA);
+    if (isnan(solarW)) snprintf(w, sizeof w, "--");
+    else snprintf(w, sizeof w, "%.0f W", solarW);
+    // Panel power at battery voltage: the MPPT's own battery current excludes
+    // whatever its load output supplies, so it can read ~0 or negative.
+    if (isnan(solarW) || isnan(vb)) snprintf(a, sizeof a, "--");
+    else snprintf(a, sizeof a, "%.1f A", solarW / vb);
     if (!isnan(d.solar.yieldKwh))
       snprintf(note, sizeof note, "%s  %.2f kWh", victronStateName(d.solar.state), d.solar.yieldKwh);
     else snprintf(note, sizeof note, "%s", victronStateName(d.solar.state));
@@ -273,18 +295,14 @@ uint32_t uiRender(const AllData &d, const UiStatus &st, uint32_t staleMs) {
     snprintf(a, sizeof a, "%.1f A", chgA);
     flow("IN", "Mains", w, a, victronStateName(d.charger.state), nullptr);
   }
-  // Loads = everything in - net into battery
-  if (!shuntOk) {
+  // Loads = everything in - what goes into the battery
+  if (isnan(outW)) {
     flow("OUT", "Loads", nullptr, nullptr, "needs shunt", "STALE");
   } else {
-    float in = (solarOk ? solarA : 0) + (chgOk ? chgA : 0);
-    float loads = max(0.f, in - d.shunt.amps);
-    // A silent Blue Smart charger is unplugged from mains (it only powers its
-    // Bluetooth from mains), so it counts as 0 A rather than making Loads approximate.
-    bool approx = dcdcRunning || !solarOk || !dcdcOk;
-    snprintf(w, sizeof w, "%s%.0f W", approx ? "~" : "", loads * d.shunt.volts);
-    snprintf(a, sizeof a, "%.1f A", loads);
-    const char *why = dcdcRunning ? "~ excludes DC-DC input" : (!solarOk || !dcdcOk) ? "~ a source is stale" : "";
+    snprintf(w, sizeof w, "%s%.0f W", approx ? "~" : "", outW);
+    if (isnan(vb)) snprintf(a, sizeof a, "--");
+    else snprintf(a, sizeof a, "%.1f A", outW / vb);
+    const char *why = dcdcRunning ? "~ excludes DC-DC input" : approx ? "~ a source is stale" : "";
     flow("OUT", "Loads", w, a, why, nullptr);
   }
 

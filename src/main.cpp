@@ -187,7 +187,12 @@ static void handleSerial() {
         Serial.printf("debug %s\n", s_debug ? "on" : "off");
         break;
       case 'p': printAll(); break;
-      case 's': uiDumpFrame(); break;
+      case 's':
+        Serial.setTxTimeoutMs(200);  // the dump is long: wait for the PC rather than drop bytes
+        uiDumpFrame();
+        Serial.flush();
+        Serial.setTxTimeoutMs(0);
+        break;
       case 'b':
         s_forceBattery = !s_forceBattery;
         s_liveUntil = 0;
